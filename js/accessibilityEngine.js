@@ -8,7 +8,6 @@ class AccessibilityEngine {
     this.lastAnnouncedMinute = null;
     this.srAnnouncer = null;
     this.srAlert = null;
-    this.voiceStatusBadge = null;
     this.voiceTranscriptBadge = null;
   }
 
@@ -23,7 +22,6 @@ class AccessibilityEngine {
   cacheDOM() {
     this.srAnnouncer = document.getElementById('sr-announcer');
     this.srAlert = document.getElementById('sr-alert');
-    this.voiceStatusBadge = document.getElementById('voice-status-indicator');
     this.voiceTranscriptBadge = document.getElementById('voice-transcript');
   }
 
@@ -65,6 +63,13 @@ class AccessibilityEngine {
       };
 
       this.recognition.onerror = (event) => {
+        const fatalErrors = ['not-allowed', 'service-not-allowed', 'audio-capture'];
+        if (fatalErrors.includes(event.error)) {
+          this.isListening = false;
+          this.updateVoiceUI(false);
+          this.announce(`Voice recognition stopped: ${event.error}.`, 'assertive');
+          return;
+        }
         if (event.error !== 'no-speech') {
           console.warn('Speech recognition error:', event.error);
         }
@@ -90,7 +95,10 @@ class AccessibilityEngine {
   toggleVoiceControl(forceState) {
     if (!this.recognition) {
       this.announce('Web Speech API is not supported in this browser. Please use Chrome or Edge.', 'assertive');
-      alert('Voice Recognition is not supported by this browser. Please use Google Chrome or Microsoft Edge.');
+      window.PersuasiveEngine?.triggerToastNudge({
+        headline: 'Voice Unsupported',
+        message: 'Web Speech API is not supported in this browser. Please use Chrome or Edge.'
+      });
       return false;
     }
 
@@ -221,18 +229,33 @@ class AccessibilityEngine {
 
     if (text.includes('fatigued') || text.includes('fatigue') || text.includes('tired') || text.includes('exhausted')) {
       window.ContextEngine.setFatigueLevel('high');
+      document.querySelectorAll('.fatigue-option-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.fatigue === 'high');
+        b.classList.toggle('ring-2', b.dataset.fatigue === 'high');
+        b.classList.toggle('ring-amber-400', b.dataset.fatigue === 'high');
+      });
       this.feedback('Fatigue mode activated, layout simplified');
       return;
     }
 
     if (text.includes('normal') || text.includes('sharp') || text.includes('alert')) {
-      window.ContextEngine.setFatigueLevel('normal');
-      this.feedback('Normal cognitive state restored');
+      const level = text.includes('sharp') ? 'low' : 'normal';
+      window.ContextEngine.setFatigueLevel(level);
+      document.querySelectorAll('.fatigue-option-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.fatigue === level);
+        b.classList.toggle('ring-2', b.dataset.fatigue === level);
+        b.classList.toggle('ring-amber-400', b.dataset.fatigue === level);
+      });
+      this.feedback(level === 'low' ? 'Sharp cognitive state activated' : 'Normal cognitive state restored');
       return;
     }
 
     if (text.includes('close') || text.includes('exit') || text.includes('dismiss')) {
       window.PersuasiveEngine.closeNudgeModal();
+      window.FocusFlowApp?.closeAssignmentModal?.();
+      window.FocusFlowApp?.closeCourseModal?.();
+      window.FocusFlowApp?.closeGoalModal?.();
+      window.FocusFlowApp?.closeConfirmModal?.(false);
       this.closeHelpModal();
       this.feedback('Panels closed');
       return;
@@ -325,23 +348,25 @@ class AccessibilityEngine {
   }
 
   announceTimerMilestone(secondsLeft, totalDuration, mode, isRunning) {
-    if (!isRunning) return;
-    const minutesLeft = Math.floor(secondsLeft / 60);
-
-    if (secondsLeft === totalDuration - 1) {
-      const modeLabel = mode === 'focus' ? 'Focus sprint' : mode === 'shortBreak' ? 'Short break' : 'Long break';
-      this.announce(`${modeLabel} started. ${minutesLeft + 1} minutes remaining.`);
-      this.lastAnnouncedMinute = minutesLeft;
+    if (!isRunning) {
+      this.lastAnnouncedMinute = null;
       return;
     }
 
-    if (secondsLeft === 300 && this.lastAnnouncedMinute !== 5) {
+    if (secondsLeft >= totalDuration - 2 && this.lastAnnouncedMinute !== 'start') {
+      const modeLabel = mode === 'focus' ? 'Focus sprint' : mode === 'shortBreak' ? 'Short break' : 'Long break';
+      this.announce(`${modeLabel} started. ${Math.ceil(secondsLeft / 60)} minutes remaining.`);
+      this.lastAnnouncedMinute = 'start';
+      return;
+    }
+
+    if (secondsLeft <= 300 && secondsLeft > 60 && this.lastAnnouncedMinute !== 5) {
       this.announce('5 minutes remaining in current session.');
       this.lastAnnouncedMinute = 5;
-    } else if (secondsLeft === 60 && this.lastAnnouncedMinute !== 1) {
+    } else if (secondsLeft <= 60 && secondsLeft > 10 && this.lastAnnouncedMinute !== 1) {
       this.announce('1 minute remaining. Prepare to transition.');
       this.lastAnnouncedMinute = 1;
-    } else if (secondsLeft === 10 && this.lastAnnouncedMinute !== 0) {
+    } else if (secondsLeft <= 10 && secondsLeft > 0 && this.lastAnnouncedMinute !== 0) {
       this.announce('10 seconds remaining.', 'assertive');
       this.lastAnnouncedMinute = 0;
     }
@@ -416,12 +441,29 @@ class AccessibilityEngine {
   }
 
   setupFocusTraps() {
-    const modals = [
+    const getModals = () => [
+      { el: document.getElementById('confirm-modal'), close: () => window.FocusFlowApp?.closeConfirmModal?.(false) },
+      { el: document.getElementById('goal-modal'), close: () => window.FocusFlowApp?.closeGoalModal?.() },
       { el: document.getElementById('a11y-help-modal'), close: () => this.closeHelpModal() },
-      { el: document.getElementById('nudge-modal-overlay'), close: () => window.PersuasiveEngine.closeNudgeModal() }
+      { el: document.getElementById('nudge-modal-overlay'), close: () => window.PersuasiveEngine.closeNudgeModal() },
+      { el: document.getElementById('assignment-modal'), close: () => window.FocusFlowApp?.closeAssignmentModal?.() },
+      { el: document.getElementById('course-modal'), close: () => window.FocusFlowApp?.closeCourseModal?.() }
     ];
 
     window.addEventListener('keydown', (e) => {
+      const modals = getModals();
+
+      if (e.key === 'Escape') {
+        for (const modal of modals) {
+          if (modal.el && (modal.el.classList.contains('open') || modal.el.classList.contains('active'))) {
+            e.preventDefault();
+            modal.close();
+            return;
+          }
+        }
+        return;
+      }
+
       if (e.key !== 'Tab') return;
       for (const modal of modals) {
         if (modal.el && (modal.el.classList.contains('open') || modal.el.classList.contains('active'))) {
@@ -441,6 +483,7 @@ class AccessibilityEngine {
               first.focus();
             }
           }
+          return;
         }
       }
     });

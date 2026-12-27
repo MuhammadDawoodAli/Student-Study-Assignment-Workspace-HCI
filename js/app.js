@@ -15,6 +15,10 @@ class FocusFlowApp {
     this.todaySessions = [];
     this.selectedCourseFilter = 'all';
     this.currentUser = null;
+    this.loadRequestSeq = 0;
+    this.hasLoadedOnce = false;
+    this.lastModalTriggers = {};
+    this.confirmResolver = null;
   }
 
   async init() {
@@ -45,27 +49,20 @@ class FocusFlowApp {
       return;
     }
 
-    // Listen to auth state changes
-    window.AuthService.onAuthStateChange(async (_event, session) => {
+    // Listen to auth state changes (single source of truth; Supabase v2 emits INITIAL_SESSION)
+    window.AuthService.onAuthStateChange(async (event, session) => {
       if (session && session.user) {
+        if (event === 'TOKEN_REFRESHED' && this.currentUser?.id === session.user.id) {
+          return;
+        }
+        if (this.currentUser?.id === session.user.id && event !== 'SIGNED_IN') {
+          return;
+        }
         await this.handleSignedIn(session.user);
-      } else {
+      } else if (event === 'SIGNED_OUT' || event === 'INITIAL_SESSION') {
         this.handleSignedOut();
       }
     });
-
-    // Initial session check
-    try {
-      const session = await window.AuthService.getSession();
-      if (session && session.user) {
-        await this.handleSignedIn(session.user);
-      } else {
-        this.showAuthView();
-      }
-    } catch (err) {
-      console.error('Initial auth check error:', err);
-      this.showAuthView();
-    }
   }
 
   // --------------------------------------------------------------------------
@@ -86,15 +83,19 @@ class FocusFlowApp {
       if (mode === 'signup') {
         tabSignup.classList.add('active', 'text-white');
         tabSignup.classList.remove('opacity-75', 'text-slate-300');
+        tabSignup.setAttribute('aria-selected', 'true');
         tabSignin.classList.remove('active', 'text-white');
         tabSignin.classList.add('opacity-75', 'text-slate-300');
+        tabSignin.setAttribute('aria-selected', 'false');
         nameWrap.classList.remove('hidden');
         submitBtn.textContent = 'Create Account';
       } else {
         tabSignin.classList.add('active', 'text-white');
         tabSignin.classList.remove('opacity-75', 'text-slate-300');
+        tabSignin.setAttribute('aria-selected', 'true');
         tabSignup.classList.remove('active', 'text-white');
         tabSignup.classList.add('opacity-75', 'text-slate-300');
+        tabSignup.setAttribute('aria-selected', 'false');
         nameWrap.classList.add('hidden');
         submitBtn.textContent = 'Sign In';
       }
@@ -200,6 +201,14 @@ class FocusFlowApp {
     this.courses = [];
     this.assignments = [];
     this.todaySessions = [];
+    this.selectedCourseFilter = 'all';
+    this.hasLoadedOnce = false;
+    if (window.PersuasiveEngine?.resetState) {
+      window.PersuasiveEngine.resetState();
+    }
+    if (window.AudioEngine?.stopAmbientSound) {
+      window.AudioEngine.stopAmbientSound(true);
+    }
     this.showAuthView();
   }
 
@@ -208,6 +217,11 @@ class FocusFlowApp {
   // --------------------------------------------------------------------------
   async loadWorkspaceData() {
     if (!this.currentUser || !window.isSupabaseConfigured()) return;
+    const reqId = ++this.loadRequestSeq;
+
+    if (!this.hasLoadedOnce) {
+      this.renderLoadingState();
+    }
 
     try {
       const [profile, courses, assignments, todayStats] = await Promise.all([
@@ -217,6 +231,10 @@ class FocusFlowApp {
         window.DbService.getTodayStats()
       ]);
 
+      // Ignore stale responses if a newer loadWorkspaceData() call started
+      if (reqId !== this.loadRequestSeq || !this.currentUser) return;
+
+      this.hasLoadedOnce = true;
       this.courses = courses;
       this.assignments = assignments;
       this.todaySessions = todayStats.todaySessions || [];
@@ -231,15 +249,63 @@ class FocusFlowApp {
         this.highlightSoundscapePill(profile.preferred_soundscape);
       }
 
-      await window.PersuasiveEngine.syncFromDatabase();
+      if (typeof window.PersuasiveEngine.hydrateFromData === 'function') {
+        window.PersuasiveEngine.hydrateFromData(profile, todayStats);
+      } else {
+        await window.PersuasiveEngine.syncFromDatabase();
+      }
 
       this.renderCourseFilters();
       this.renderAssignmentSelects();
       this.renderAssignmentsList();
       this.renderAdaptivePanels();
     } catch (err) {
+      if (reqId !== this.loadRequestSeq) return;
       console.error('Failed to load workspace data:', err);
+      this.renderWorkspaceError(err.message || 'Could not load your courses and assignments.');
+      window.PersuasiveEngine?.triggerToastNudge({
+        headline: 'Workspace Sync Error',
+        message: err.message || 'Could not load your courses and assignments.'
+      });
     }
+  }
+
+  renderLoadingState() {
+    const container = document.getElementById('assignments-list');
+    if (container) {
+      container.innerHTML = [1, 2, 3].map(() => `
+        <div class="skeleton-card p-4 rounded-2xl flex items-center justify-between gap-3" aria-hidden="true">
+          <div class="flex items-center gap-3 flex-1">
+            <div class="w-6 h-6 rounded-md bg-white/10"></div>
+            <div class="space-y-2 flex-1">
+              <div class="h-3.5 w-2/5 rounded bg-white/10"></div>
+              <div class="h-2.5 w-3/5 rounded bg-white/5"></div>
+            </div>
+          </div>
+          <div class="h-7 w-16 rounded-xl bg-white/10"></div>
+        </div>
+      `).join('');
+    }
+    const nightSummary = document.getElementById('night-summary-text');
+    if (nightSummary) nightSummary.textContent = 'Syncing your study summary...';
+  }
+
+  renderWorkspaceError(message) {
+    const container = document.getElementById('assignments-list');
+    if (!container) return;
+    container.innerHTML = `
+      <div class="p-6 rounded-2xl bg-rose-500/10 border border-rose-400/30 text-center space-y-3" role="alert">
+        <p class="text-sm font-bold text-rose-200">Unable to load assignments</p>
+        <p class="text-xs text-rose-100/80">${this.escapeHtml(message)}</p>
+        <button id="retry-workspace-load-btn" type="button" class="px-4 py-2 min-h-[40px] rounded-xl bg-rose-500 hover:bg-rose-400 text-xs font-bold text-white transition-all">
+          Retry Sync
+        </button>
+      </div>
+    `;
+    document.getElementById('retry-workspace-load-btn')?.addEventListener('click', () => {
+      this.hasLoadedOnce = false;
+      this.loadWorkspaceData();
+    });
   }
 
   // --------------------------------------------------------------------------
@@ -297,12 +363,8 @@ class FocusFlowApp {
     }
 
     if (editGoalBtn) {
-      editGoalBtn.addEventListener('click', async () => {
-        const current = window.PersuasiveEngine.state.dailyGoal || 4;
-        const input = prompt('Set your daily study sprint goal (1–20 sessions):', String(current));
-        if (input !== null) {
-          await window.PersuasiveEngine.setDailyGoal(input);
-        }
+      editGoalBtn.addEventListener('click', () => {
+        this.openGoalModal();
       });
     }
 
@@ -330,7 +392,9 @@ class FocusFlowApp {
 
     Object.entries(pills).forEach(([key, pill]) => {
       if (!pill) return;
-      if (key === activeMode) {
+      const isActive = key === activeMode;
+      pill.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      if (isActive) {
         pill.classList.add('active', 'bg-indigo-600/30', 'border-indigo-400');
         pill.classList.remove('opacity-60');
       } else {
@@ -396,14 +460,30 @@ class FocusFlowApp {
           popoverBtn.setAttribute('aria-expanded', 'false');
         }
       });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !popover.classList.contains('hidden')) {
+          popover.classList.add('hidden');
+          popoverBtn.setAttribute('aria-expanded', 'false');
+          popoverBtn.focus();
+        }
+      });
     }
 
     if (muteBtn) {
       muteBtn.addEventListener('click', () => {
-        const isMuted = window.AudioEngine.toggleMute();
-        muteBtn.innerHTML = isMuted
-          ? `<svg class="w-4 h-4 sm:w-5 sm:h-5 text-rose-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" /><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2" /></svg>`
-          : `<svg class="w-4 h-4 sm:w-5 sm:h-5 text-indigo-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" /></svg>`;
+        window.AudioEngine.toggleMute();
+      });
+    }
+
+    if (window.AudioEngine?.onStateChange) {
+      window.AudioEngine.onStateChange(({ isMuted, isAmbientPlaying }) => {
+        if (muteBtn) {
+          muteBtn.innerHTML = isMuted
+            ? `<svg class="w-4 h-4 sm:w-5 sm:h-5 text-rose-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" /><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2" /></svg>`
+            : `<svg class="w-4 h-4 sm:w-5 sm:h-5 text-indigo-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z" /></svg>`;
+        }
+        this.updateAmbientStatusLabel(isAmbientPlaying);
       });
     }
 
@@ -512,10 +592,16 @@ class FocusFlowApp {
     document.getElementById('open-assignment-modal-btn')?.addEventListener('click', () => this.openAssignmentModal());
     document.getElementById('close-assignment-modal-btn')?.addEventListener('click', () => this.closeAssignmentModal());
     document.getElementById('cancel-assignment-modal-btn')?.addEventListener('click', () => this.closeAssignmentModal());
+    document.getElementById('assignment-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'assignment-modal') this.closeAssignmentModal();
+    });
 
-    // Assignment Form Submit (Create or Update)
+    // Assignment Form Submit (Create or Update) with double-submit lock
     document.getElementById('assignment-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = document.getElementById('assignment-submit-btn');
+      if (submitBtn?.disabled) return;
+
       const id = document.getElementById('assignment-id-input').value;
       const payload = {
         title: document.getElementById('assignment-title-input').value,
@@ -526,6 +612,11 @@ class FocusFlowApp {
         notes: document.getElementById('assignment-notes-input').value
       };
 
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Saving...';
+      }
+
       try {
         if (id) {
           await window.DbService.updateAssignment(id, payload);
@@ -535,20 +626,39 @@ class FocusFlowApp {
         this.closeAssignmentModal();
         await this.loadWorkspaceData();
       } catch (err) {
-        alert(err.message || 'Could not save assignment.');
+        window.PersuasiveEngine?.triggerToastNudge({
+          headline: 'Save Failed',
+          message: err.message || 'Could not save assignment.'
+        });
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Save Assignment';
+        }
       }
     });
 
     // Course Modal Open/Close
     document.getElementById('open-course-modal-btn')?.addEventListener('click', () => this.openCourseModal());
     document.getElementById('close-course-modal-btn')?.addEventListener('click', () => this.closeCourseModal());
+    document.getElementById('course-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'course-modal') this.closeCourseModal();
+    });
 
-    // Course Form Submit
+    // Course Form Submit with double-submit lock
     document.getElementById('course-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = document.getElementById('course-submit-btn');
+      if (submitBtn?.disabled) return;
+
       const code = document.getElementById('course-code-input').value;
       const name = document.getElementById('course-name-input').value;
       const color = document.getElementById('course-color-input').value;
+
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Adding...';
+      }
 
       try {
         await window.DbService.createCourse({ code, name, color });
@@ -556,7 +666,47 @@ class FocusFlowApp {
         await this.loadWorkspaceData();
         this.renderCoursesModalList();
       } catch (err) {
-        alert(err.message || 'Could not add course.');
+        window.PersuasiveEngine?.triggerToastNudge({
+          headline: 'Course Error',
+          message: err.message || 'Could not add course.'
+        });
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Add Course';
+        }
+      }
+    });
+
+    // Confirm Modal bindings
+    document.getElementById('confirm-modal-cancel-btn')?.addEventListener('click', () => this.closeConfirmModal(false));
+    document.getElementById('confirm-modal-accept-btn')?.addEventListener('click', () => this.closeConfirmModal(true));
+    document.getElementById('confirm-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'confirm-modal') this.closeConfirmModal(false);
+    });
+
+    // Goal Modal bindings
+    document.getElementById('close-goal-modal-btn')?.addEventListener('click', () => this.closeGoalModal());
+    document.getElementById('cancel-goal-modal-btn')?.addEventListener('click', () => this.closeGoalModal());
+    document.getElementById('goal-modal')?.addEventListener('click', (e) => {
+      if (e.target.id === 'goal-modal') this.closeGoalModal();
+    });
+    document.getElementById('goal-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const submitBtn = document.getElementById('goal-submit-btn');
+      const val = document.getElementById('goal-input')?.value;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Saving...';
+      }
+      try {
+        await window.PersuasiveEngine.setDailyGoal(val);
+        this.closeGoalModal();
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = 'Save Goal';
+        }
       }
     });
   }
@@ -575,20 +725,103 @@ class FocusFlowApp {
     document.getElementById('assignment-notes-input').value = assignment?.notes || '';
 
     if (titleEl) titleEl.textContent = assignment ? 'Edit Assignment' : 'New Assignment';
+    this.lastModalTriggers['assignment-modal'] = document.activeElement;
     modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    setTimeout(() => document.getElementById('assignment-title-input')?.focus(), 50);
   }
 
   closeAssignmentModal() {
-    document.getElementById('assignment-modal')?.classList.remove('open');
+    const modal = document.getElementById('assignment-modal');
+    if (modal) {
+      modal.classList.remove('open');
+      modal.setAttribute('aria-hidden', 'true');
+      const trigger = this.lastModalTriggers['assignment-modal'];
+      if (trigger && typeof trigger.focus === 'function') trigger.focus();
+      delete this.lastModalTriggers['assignment-modal'];
+    }
   }
 
   openCourseModal() {
     this.renderCoursesModalList();
-    document.getElementById('course-modal')?.classList.add('open');
+    const modal = document.getElementById('course-modal');
+    if (modal) {
+      this.lastModalTriggers['course-modal'] = document.activeElement;
+      modal.classList.add('open');
+      modal.setAttribute('aria-hidden', 'false');
+      setTimeout(() => document.getElementById('course-code-input')?.focus(), 50);
+    }
   }
 
   closeCourseModal() {
-    document.getElementById('course-modal')?.classList.remove('open');
+    const modal = document.getElementById('course-modal');
+    if (modal) {
+      modal.classList.remove('open');
+      modal.setAttribute('aria-hidden', 'true');
+      const trigger = this.lastModalTriggers['course-modal'];
+      if (trigger && typeof trigger.focus === 'function') trigger.focus();
+      delete this.lastModalTriggers['course-modal'];
+    }
+  }
+
+  openGoalModal() {
+    const modal = document.getElementById('goal-modal');
+    const input = document.getElementById('goal-input');
+    if (!modal || !input) return;
+    input.value = String(window.PersuasiveEngine.state.dailyGoal || 4);
+    this.lastModalTriggers['goal-modal'] = document.activeElement;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    setTimeout(() => { input.focus(); input.select(); }, 50);
+  }
+
+  closeGoalModal() {
+    const modal = document.getElementById('goal-modal');
+    if (modal) {
+      modal.classList.remove('open');
+      modal.setAttribute('aria-hidden', 'true');
+      const trigger = this.lastModalTriggers['goal-modal'];
+      if (trigger && typeof trigger.focus === 'function') trigger.focus();
+      delete this.lastModalTriggers['goal-modal'];
+    }
+  }
+
+  openConfirmModal({ title = 'Confirm Action', message = 'Are you sure?', acceptLabel = 'Delete' }) {
+    const modal = document.getElementById('confirm-modal');
+    const titleEl = document.getElementById('confirm-modal-title');
+    const msgEl = document.getElementById('confirm-modal-message');
+    const acceptBtn = document.getElementById('confirm-modal-accept-btn');
+    if (!modal) return Promise.resolve(false);
+
+    if (titleEl) titleEl.textContent = title;
+    if (msgEl) msgEl.textContent = message;
+    if (acceptBtn) acceptBtn.textContent = acceptLabel;
+
+    this.lastModalTriggers['confirm-modal'] = document.activeElement;
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    setTimeout(() => document.getElementById('confirm-modal-cancel-btn')?.focus(), 50);
+
+    return new Promise((resolve) => {
+      this.confirmResolver = resolve;
+    });
+  }
+
+  closeConfirmModal(accepted = false) {
+    const modal = document.getElementById('confirm-modal');
+    if (modal) {
+      modal.classList.remove('open');
+      modal.setAttribute('aria-hidden', 'true');
+    }
+    const trigger = this.lastModalTriggers['confirm-modal'];
+    if (trigger && typeof trigger.focus === 'function') trigger.focus();
+    delete this.lastModalTriggers['confirm-modal'];
+
+    if (typeof this.confirmResolver === 'function') {
+      const resolve = this.confirmResolver;
+      this.confirmResolver = null;
+      resolve(Boolean(accepted));
+    }
   }
 
   renderCoursesModalList() {
@@ -603,7 +836,7 @@ class FocusFlowApp {
     list.innerHTML = this.courses.map(c => `
       <div class="flex items-center justify-between p-2.5 rounded-xl bg-black/30 border border-white/10">
         <div class="flex items-center gap-2.5 min-w-0">
-          <span class="w-3 h-3 rounded-full flex-shrink-0" style="background:${this.escapeHtml(c.color)}"></span>
+          <span class="w-3 h-3 rounded-full flex-shrink-0" style="background:${this.sanitizeHexColor(c.color)}"></span>
           <span class="text-xs font-bold text-white">${this.escapeHtml(c.code)}</span>
           <span class="text-xs text-slate-300 truncate">${this.escapeHtml(c.name)}</span>
         </div>
@@ -613,10 +846,22 @@ class FocusFlowApp {
 
     list.querySelectorAll('[data-delete-course]').forEach(btn => {
       btn.addEventListener('click', async () => {
-        if (confirm('Delete this course? Linked assignments will remain as uncategorized.')) {
-          await window.DbService.deleteCourse(btn.dataset.deleteCourse);
-          await this.loadWorkspaceData();
-          this.renderCoursesModalList();
+        const confirmed = await this.openConfirmModal({
+          title: 'Delete Course?',
+          message: 'Linked assignments will remain saved as uncategorized.',
+          acceptLabel: 'Delete Course'
+        });
+        if (confirmed) {
+          try {
+            await window.DbService.deleteCourse(btn.dataset.deleteCourse);
+            await this.loadWorkspaceData();
+            this.renderCoursesModalList();
+          } catch (err) {
+            window.PersuasiveEngine?.triggerToastNudge({
+              headline: 'Delete Failed',
+              message: err.message || 'Could not delete course.'
+            });
+          }
         }
       });
     });
@@ -637,7 +882,7 @@ class FocusFlowApp {
       const isActive = this.selectedCourseFilter === c.id;
       html += `
         <button data-course-filter="${c.id}" class="px-3 py-1.5 rounded-xl text-xs font-semibold glass-pill flex items-center gap-1.5 ${isActive ? 'active border-indigo-400 text-white' : 'text-slate-300 opacity-80'}">
-          <span class="w-2 h-2 rounded-full" style="background:${this.escapeHtml(c.color)}"></span>
+          <span class="w-2 h-2 rounded-full" style="background:${this.sanitizeHexColor(c.color)}"></span>
           <span>${this.escapeHtml(c.code)}</span>
         </button>
       `;
@@ -687,12 +932,29 @@ class FocusFlowApp {
     });
 
     if (filtered.length === 0) {
+      const hasActiveFilters = this.selectedCourseFilter !== 'all' || statusFilter !== 'all' || search.length > 0;
       container.innerHTML = `
-        <div class="p-8 rounded-2xl bg-black/20 border border-white/10 text-center space-y-2">
-          <p class="text-sm font-semibold text-slate-300">No assignments found</p>
-          <p class="text-xs text-slate-400">Click <strong>+ New Assignment</strong> to add coursework and link it to your Pomodoro timer.</p>
+        <div class="p-8 rounded-2xl bg-black/20 border border-white/10 text-center space-y-3">
+          <p class="text-sm font-semibold text-slate-200">${hasActiveFilters ? 'No matching assignments' : 'No assignments yet'}</p>
+          <p class="text-xs text-slate-400">${hasActiveFilters ? 'Try clearing your search or course filters.' : 'Add your first coursework item and link it to your Pomodoro timer.'}</p>
+          <div class="pt-1">
+            ${hasActiveFilters
+              ? `<button id="empty-clear-filters-btn" type="button" class="px-4 py-2 min-h-[40px] rounded-xl glass-pill text-xs font-semibold text-slate-200 hover:text-white">Clear Filters</button>`
+              : `<button id="empty-new-assignment-btn" type="button" class="px-4 py-2 min-h-[40px] rounded-xl bg-gradient-to-r from-indigo-500 to-purple-600 text-xs font-bold text-white shadow-lg">+ New Assignment</button>`
+            }
+          </div>
         </div>
       `;
+      document.getElementById('empty-new-assignment-btn')?.addEventListener('click', () => this.openAssignmentModal());
+      document.getElementById('empty-clear-filters-btn')?.addEventListener('click', () => {
+        this.selectedCourseFilter = 'all';
+        const searchEl = document.getElementById('assignment-search-input');
+        const statusEl = document.getElementById('assignment-status-filter');
+        if (searchEl) searchEl.value = '';
+        if (statusEl) statusEl.value = 'all';
+        this.renderCourseFilters();
+        this.renderAssignmentsList();
+      });
       return;
     }
 
@@ -709,13 +971,13 @@ class FocusFlowApp {
       const isFocused = window.PersuasiveEngine.activeAssignmentId === a.id;
       const isOverdue = !isCompleted && a.due_date && a.due_date < todayStr;
       const courseBadge = a.courses
-        ? `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold border border-white/10" style="background:${this.escapeHtml(a.courses.color)}22; color:${this.escapeHtml(a.courses.color)}">${this.escapeHtml(a.courses.code)}</span>`
+        ? `<span class="px-2 py-0.5 rounded-md text-[10px] font-bold border border-white/10" style="background:${this.sanitizeHexColor(a.courses.color)}22; color:${this.sanitizeHexColor(a.courses.color)}">${this.escapeHtml(a.courses.code)}</span>`
         : '';
 
       return `
         <div class="p-4 rounded-2xl glass-card border ${isFocused ? 'border-indigo-400 ring-1 ring-indigo-400/50' : 'border-white/10'} flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all">
           <div class="flex items-start gap-3 min-w-0 flex-1">
-            <button data-toggle-complete="${a.id}" class="mt-0.5 w-5 h-5 rounded-md border flex-shrink-0 flex items-center justify-center transition-all ${isCompleted ? 'bg-emerald-500 border-emerald-400 text-white' : 'border-white/30 hover:border-indigo-400'}" aria-label="Toggle completion">
+            <button data-toggle-complete="${a.id}" class="mt-0.5 w-6 h-6 rounded-md border flex-shrink-0 flex items-center justify-center transition-all ${isCompleted ? 'bg-emerald-500 border-emerald-400 text-white' : 'border-white/30 hover:border-indigo-400'}" aria-label="Toggle completion">
               ${isCompleted ? '✓' : ''}
             </button>
             <div class="min-w-0 flex-1 space-y-1">
@@ -751,8 +1013,15 @@ class FocusFlowApp {
         const item = this.assignments.find(x => x.id === btn.dataset.toggleComplete);
         if (!item) return;
         const nextStatus = item.status === 'completed' ? 'todo' : 'completed';
-        await window.DbService.updateAssignment(item.id, { status: nextStatus });
-        await this.loadWorkspaceData();
+        try {
+          await window.DbService.updateAssignment(item.id, { status: nextStatus });
+          await this.loadWorkspaceData();
+        } catch (err) {
+          window.PersuasiveEngine?.triggerToastNudge({
+            headline: 'Update Failed',
+            message: err.message || 'Could not update assignment status.'
+          });
+        }
       });
     });
 
@@ -777,12 +1046,24 @@ class FocusFlowApp {
 
     container.querySelectorAll('[data-delete-assignment]').forEach(btn => {
       btn.addEventListener('click', async () => {
-        if (confirm('Delete this assignment?')) {
-          await window.DbService.deleteAssignment(btn.dataset.deleteAssignment);
-          if (window.PersuasiveEngine.activeAssignmentId === btn.dataset.deleteAssignment) {
-            window.PersuasiveEngine.setActiveAssignment(null);
+        const confirmed = await this.openConfirmModal({
+          title: 'Delete Assignment?',
+          message: 'This will permanently remove the assignment from your workspace.',
+          acceptLabel: 'Delete'
+        });
+        if (confirmed) {
+          try {
+            await window.DbService.deleteAssignment(btn.dataset.deleteAssignment);
+            if (window.PersuasiveEngine.activeAssignmentId === btn.dataset.deleteAssignment) {
+              window.PersuasiveEngine.setActiveAssignment(null);
+            }
+            await this.loadWorkspaceData();
+          } catch (err) {
+            window.PersuasiveEngine?.triggerToastNudge({
+              headline: 'Delete Failed',
+              message: err.message || 'Could not delete assignment.'
+            });
           }
-          await this.loadWorkspaceData();
         }
       });
     });
@@ -792,10 +1073,21 @@ class FocusFlowApp {
   // ADAPTIVE CIRCADIAN PANELS (DB-DRIVEN)
   // --------------------------------------------------------------------------
   renderAdaptivePanels() {
-    // 1. Morning Priority Queue
+    // 1. Morning Priority Queue (sorted by priority then earliest due date)
     const morningList = document.getElementById('morning-priority-list');
     if (morningList) {
-      const pending = this.assignments.filter(a => a.status !== 'completed').slice(0, 3);
+      const priorityRank = { high: 0, medium: 1, low: 2 };
+      const pending = this.assignments
+        .filter(a => a.status !== 'completed')
+        .sort((a, b) => {
+          const pDiff = (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1);
+          if (pDiff !== 0) return pDiff;
+          if (a.due_date && b.due_date) return a.due_date.localeCompare(b.due_date);
+          if (a.due_date) return -1;
+          if (b.due_date) return 1;
+          return 0;
+        })
+        .slice(0, 3);
       if (pending.length === 0) {
         morningList.innerHTML = `<div class="col-span-3 text-slate-400">All caught up! Add a new assignment below to plan your morning.</div>`;
       } else {
@@ -862,11 +1154,17 @@ class FocusFlowApp {
   // --------------------------------------------------------------------------
   bindKeyboardShortcuts() {
     window.addEventListener('keydown', (e) => {
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
       if (!this.currentUser) return;
+
+      // Ignore global shortcuts while any modal is open
+      const modalOpen = ['confirm-modal', 'goal-modal', 'assignment-modal', 'course-modal', 'a11y-help-modal', 'nudge-modal-overlay']
+        .some(id => document.getElementById(id)?.classList.contains('open'));
+      if (modalOpen) return;
 
       switch (e.code) {
         case 'Space':
+          if (['BUTTON', 'A'].includes(document.activeElement?.tagName)) return;
           e.preventDefault();
           if (window.PersuasiveEngine.isRunning) window.PersuasiveEngine.pauseTimer();
           else window.PersuasiveEngine.startTimer();
@@ -922,11 +1220,11 @@ class FocusFlowApp {
     const startPauseText = document.getElementById('start-pause-text');
     if (startPauseIcon && startPauseText) {
       if (data.isRunning) {
-        startPauseIcon.innerHTML = `<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 9v6m4-6v6" />`;
+        startPauseIcon.innerHTML = `<svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 9v6m4-6v6" /></svg>`;
         startPauseText.textContent = 'Pause';
         timerWrap?.classList.add('timer-pulse-active');
       } else {
-        startPauseIcon.innerHTML = `<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />`;
+        startPauseIcon.innerHTML = `<svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" /></svg>`;
         startPauseText.textContent = 'Start Focus';
         timerWrap?.classList.remove('timer-pulse-active');
       }
@@ -991,6 +1289,10 @@ class FocusFlowApp {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  sanitizeHexColor(color) {
+    return /^#[0-9a-fA-F]{6}$/.test(String(color || '')) ? color : '#6366f1';
   }
 }
 

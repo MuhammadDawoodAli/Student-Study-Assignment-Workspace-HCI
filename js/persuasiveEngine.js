@@ -19,6 +19,8 @@ class PersuasiveEngine {
     this.totalDuration = this.durations.focus;
     this.isRunning = false;
     this.timerInterval = null;
+    this.endTime = null;
+    this.goalGradientFired = false;
     this.activeAssignmentId = null;
     this.onSessionLogged = null; // Callback for App to refresh assignment list & logs
 
@@ -72,6 +74,34 @@ class PersuasiveEngine {
     this.listeners = [];
   }
 
+  hydrateFromData(profile, todayStats) {
+    this.state = {
+      streak: profile?.current_streak || 0,
+      longestStreak: profile?.longest_streak || 0,
+      completedSessionsToday: todayStats?.completedSessionsToday || 0,
+      totalMinutesToday: todayStats?.totalMinutesToday || 0,
+      dailyGoal: profile?.daily_goal || 4
+    };
+    this.notify();
+  }
+
+  resetState() {
+    this.pauseTimer();
+    this.activeAssignmentId = null;
+    this.currentMode = 'focus';
+    this.totalDuration = this.durations.focus;
+    this.timeLeft = this.totalDuration;
+    this.goalGradientFired = false;
+    this.state = {
+      streak: 0,
+      longestStreak: 0,
+      completedSessionsToday: 0,
+      totalMinutesToday: 0,
+      dailyGoal: 4
+    };
+    this.notify();
+  }
+
   /**
    * Loads real user stats (streak, daily goal, today's sessions & minutes) from Supabase.
    */
@@ -83,15 +113,7 @@ class PersuasiveEngine {
         window.DbService.getTodayStats()
       ]);
 
-      this.state = {
-        streak: profile.current_streak || 0,
-        longestStreak: profile.longest_streak || 0,
-        completedSessionsToday: todayStats.completedSessionsToday || 0,
-        totalMinutesToday: todayStats.totalMinutesToday || 0,
-        dailyGoal: profile.daily_goal || 4
-      };
-
-      this.notify();
+      this.hydrateFromData(profile, todayStats);
     } catch (err) {
       console.error('Failed to sync focus stats from database:', err);
     }
@@ -120,6 +142,7 @@ class PersuasiveEngine {
     this.currentMode = mode;
     this.totalDuration = this.durations[mode];
     this.timeLeft = this.totalDuration;
+    this.goalGradientFired = false;
     this.notify();
   }
 
@@ -127,30 +150,44 @@ class PersuasiveEngine {
     if (this.isRunning) return;
 
     this.isRunning = true;
+    this.endTime = Date.now() + this.timeLeft * 1000;
     if (window.AudioEngine) {
       window.AudioEngine.playStartChime();
     }
 
     this.timerInterval = setInterval(() => {
-      if (this.timeLeft > 0) {
-        this.timeLeft--;
+      const remaining = Math.max(0, Math.ceil((this.endTime - Date.now()) / 1000));
+      if (remaining !== this.timeLeft) {
+        this.timeLeft = remaining;
 
-        if (this.currentMode === 'focus' && this.timeLeft === Math.floor(this.totalDuration * 0.2)) {
+        if (
+          this.currentMode === 'focus' &&
+          !this.goalGradientFired &&
+          this.timeLeft > 0 &&
+          this.timeLeft <= Math.floor(this.totalDuration * 0.2)
+        ) {
+          this.goalGradientFired = true;
           this.triggerNudge('goal-gradient');
         }
 
         this.notify();
-      } else {
+      }
+
+      if (remaining <= 0) {
         this.handleTimerCompletion(true);
       }
-    }, 1000);
+    }, 250);
 
     this.notify();
   }
 
   pauseTimer() {
     if (!this.isRunning) return;
+    if (this.endTime) {
+      this.timeLeft = Math.max(0, Math.ceil((this.endTime - Date.now()) / 1000));
+    }
     this.isRunning = false;
+    this.endTime = null;
     clearInterval(this.timerInterval);
     this.timerInterval = null;
     this.notify();
@@ -159,6 +196,7 @@ class PersuasiveEngine {
   resetTimer() {
     this.pauseTimer();
     this.timeLeft = this.totalDuration;
+    this.goalGradientFired = false;
     this.notify();
   }
 
@@ -198,24 +236,37 @@ class PersuasiveEngine {
         }
       } catch (err) {
         console.error('Error logging focus session:', err);
+        this.triggerToastNudge({
+          headline: 'Sync Issue',
+          message: 'Could not save this session to the database. Please check your connection.'
+        });
       }
 
       if (!prevGoalMet && this.state.completedSessionsToday >= this.state.dailyGoal && window.AudioEngine) {
         setTimeout(() => window.AudioEngine.playStreakCelebration(), 1200);
       }
 
-      const modalNudge = this.state.completedSessionsToday % 2 === 0
+      // Default next cycle to recovery break
+      const isLongBreak = this.state.completedSessionsToday > 0 && this.state.completedSessionsToday % 4 === 0;
+      this.currentMode = isLongBreak ? 'longBreak' : 'shortBreak';
+      this.totalDuration = this.durations[this.currentMode];
+      this.timeLeft = this.totalDuration;
+      this.goalGradientFired = false;
+
+      const baseNudge = this.state.completedSessionsToday % 2 === 0
         ? this.nudgeLibrary.find(n => n.id === 'social-proof')
         : this.nudgeLibrary.find(n => n.id === 'retention-boost');
 
-      this.displayNudgeModal(modalNudge);
+      const breakLabel = isLongBreak ? '15-Min Long Break' : '5-Min Break';
+      const modalNudge = {
+        ...baseNudge,
+        message: isLongBreak
+          ? 'You completed 4 focus sprints! A 15-minute screen-free break helps restore deep concentration.'
+          : baseNudge.message,
+        actionText: `Start ${breakLabel}`
+      };
 
-      // Default next cycle to recovery break
-      this.currentMode = (this.state.completedSessionsToday > 0 && this.state.completedSessionsToday % 4 === 0)
-        ? 'longBreak'
-        : 'shortBreak';
-      this.totalDuration = this.durations[this.currentMode];
-      this.timeLeft = this.totalDuration;
+      this.displayNudgeModal(modalNudge);
     } else {
       // Log break session too
       try {
@@ -233,11 +284,16 @@ class PersuasiveEngine {
         }
       } catch (err) {
         console.error('Error logging break session:', err);
+        this.triggerToastNudge({
+          headline: 'Sync Issue',
+          message: 'Could not log this break session. Please check your connection.'
+        });
       }
 
       this.currentMode = 'focus';
       this.totalDuration = this.durations.focus;
       this.timeLeft = this.totalDuration;
+      this.goalGradientFired = false;
 
       this.triggerToastNudge({
         headline: 'Break Complete',
@@ -274,7 +330,12 @@ class PersuasiveEngine {
     if (modalConfirmBtn && nudge.actionText) modalConfirmBtn.textContent = nudge.actionText;
     if (modalDismissBtn && nudge.secondaryText) modalDismissBtn.textContent = nudge.secondaryText;
 
+    this.lastNudgeTriggerEl = document.activeElement;
     modalOverlay.classList.add('open');
+    modalOverlay.setAttribute('aria-hidden', 'false');
+    if (modalConfirmBtn) {
+      setTimeout(() => modalConfirmBtn.focus(), 50);
+    }
 
     if (window.AudioEngine) {
       window.AudioEngine.playNudgeAlert();
@@ -285,24 +346,48 @@ class PersuasiveEngine {
     const modalOverlay = document.getElementById('nudge-modal-overlay');
     if (modalOverlay) {
       modalOverlay.classList.remove('open');
+      modalOverlay.setAttribute('aria-hidden', 'true');
+      if (this.lastNudgeTriggerEl && typeof this.lastNudgeTriggerEl.focus === 'function') {
+        this.lastNudgeTriggerEl.focus();
+        this.lastNudgeTriggerEl = null;
+      }
     }
   }
 
   triggerToastNudge(nudge) {
     const container = document.getElementById('toast-container');
-    if (!container) return;
+    if (!container || !nudge) return;
 
     const toast = document.createElement('div');
     toast.className = 'toast-item';
-    toast.innerHTML = `
-      <div class="text-xl">✨</div>
-      <div class="flex-1">
-        <div class="text-xs font-semibold tracking-wider uppercase text-sky-400">${nudge.headline}</div>
-        <div class="text-xs text-slate-200 mt-0.5 leading-snug">${nudge.message}</div>
-      </div>
-      <button class="text-slate-400 hover:text-white p-1 text-sm font-bold ml-1" aria-label="Dismiss">&times;</button>
-    `;
-    toast.querySelector('button').addEventListener('click', () => toast.remove());
+
+    const icon = document.createElement('div');
+    icon.className = 'text-xl';
+    icon.textContent = nudge.icon || '✨';
+
+    const body = document.createElement('div');
+    body.className = 'flex-1 min-w-0';
+
+    const headlineEl = document.createElement('div');
+    headlineEl.className = 'text-xs font-semibold tracking-wider uppercase text-sky-400';
+    headlineEl.textContent = nudge.headline || 'Notice';
+
+    const messageEl = document.createElement('div');
+    messageEl.className = 'text-xs text-slate-200 mt-0.5 leading-snug';
+    messageEl.textContent = nudge.message || '';
+
+    body.appendChild(headlineEl);
+    body.appendChild(messageEl);
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.className = 'text-slate-400 hover:text-white p-1 text-sm font-bold ml-1';
+    dismissBtn.setAttribute('aria-label', 'Dismiss');
+    dismissBtn.textContent = '×';
+    dismissBtn.addEventListener('click', () => toast.remove());
+
+    toast.appendChild(icon);
+    toast.appendChild(body);
+    toast.appendChild(dismissBtn);
 
     container.appendChild(toast);
 

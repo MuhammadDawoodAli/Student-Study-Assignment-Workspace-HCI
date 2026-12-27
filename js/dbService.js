@@ -208,26 +208,34 @@ class DbService {
     if (sessErr) throw sessErr;
 
     if (mode === 'focus') {
-      // 2. Increment assignment completed_pomodoros if linked
+      // 2. Atomically increment assignment completed_pomodoros if linked
       if (assignmentId) {
-        const { data: currentTask } = await this.client
-          .from('assignments')
-          .select('completed_pomodoros, status')
-          .eq('id', assignmentId)
-          .eq('user_id', userId)
-          .single();
+        const { error: rpcErr } = await this.client.rpc('increment_assignment_pomodoro', {
+          p_assignment_id: assignmentId
+        });
 
-        if (currentTask) {
-          const nextStatus = currentTask.status === 'todo' ? 'in_progress' : currentTask.status;
-          await this.client
+        // Fallback if RPC has not yet been deployed to the Supabase project
+        if (rpcErr) {
+          const { data: currentTask, error: taskErr } = await this.client
             .from('assignments')
-            .update({
-              completed_pomodoros: (currentTask.completed_pomodoros || 0) + 1,
-              status: nextStatus,
-              updated_at: new Date().toISOString()
-            })
+            .select('completed_pomodoros, status')
             .eq('id', assignmentId)
-            .eq('user_id', userId);
+            .eq('user_id', userId)
+            .maybeSingle();
+
+          if (!taskErr && currentTask) {
+            const nextStatus = currentTask.status === 'todo' ? 'in_progress' : currentTask.status;
+            const { error: updErr } = await this.client
+              .from('assignments')
+              .update({
+                completed_pomodoros: (currentTask.completed_pomodoros || 0) + 1,
+                status: nextStatus,
+                updated_at: new Date().toISOString()
+              })
+              .eq('id', assignmentId)
+              .eq('user_id', userId);
+            if (updErr) console.error('Fallback pomodoro increment failed:', updErr);
+          }
         }
       }
 

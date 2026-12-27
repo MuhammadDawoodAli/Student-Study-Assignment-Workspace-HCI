@@ -174,3 +174,77 @@ drop policy if exists "Users can delete their own focus sessions" on public.focu
 create policy "Users can delete their own focus sessions"
   on public.focus_sessions for delete
   using (auth.uid() = user_id);
+
+-- ----------------------------------------------------------------------------
+-- 5. CROSS-USER FOREIGN KEY OWNERSHIP TRIGGERS (RLS DEFENSE-IN-DEPTH)
+-- ----------------------------------------------------------------------------
+create or replace function public.verify_assignment_course_owner()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+  if new.course_id is not null then
+    if not exists (
+      select 1 from public.courses
+      where id = new.course_id and user_id = new.user_id
+    ) then
+      raise exception 'Invalid course_id: course does not belong to user';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_verify_assignment_course_owner on public.assignments;
+create trigger trg_verify_assignment_course_owner
+  before insert or update of course_id, user_id on public.assignments
+  for each row execute procedure public.verify_assignment_course_owner();
+
+create or replace function public.verify_session_assignment_owner()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+  if new.assignment_id is not null then
+    if not exists (
+      select 1 from public.assignments
+      where id = new.assignment_id and user_id = new.user_id
+    ) then
+      raise exception 'Invalid assignment_id: assignment does not belong to user';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_verify_session_assignment_owner on public.focus_sessions;
+create trigger trg_verify_session_assignment_owner
+  before insert or update of assignment_id, user_id on public.focus_sessions
+  for each row execute procedure public.verify_session_assignment_owner();
+
+-- ----------------------------------------------------------------------------
+-- 6. ATOMIC POMODORO INCREMENT RPC (PREVENTS LOST COUNTS UNDER CONCURRENCY)
+-- ----------------------------------------------------------------------------
+create or replace function public.increment_assignment_pomodoro(p_assignment_id uuid)
+returns public.assignments
+language plpgsql
+security invoker set search_path = public
+as $$
+declare
+  v_row public.assignments;
+begin
+  update public.assignments
+  set
+    completed_pomodoros = completed_pomodoros + 1,
+    status = case when status = 'todo' then 'in_progress' else status end,
+    updated_at = now()
+  where id = p_assignment_id and user_id = auth.uid()
+  returning * into v_row;
+
+  return v_row;
+end;
+$$;
+
+grant execute on function public.increment_assignment_pomodoro(uuid) to authenticated;

@@ -146,8 +146,6 @@
 
 * {
   box-sizing: border-box;
-  margin: 0;
-  padding: 0;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -158,9 +156,17 @@ html, body {
   font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
   overflow-x: hidden;
   transition: background-color 0.8s cubic-bezier(0.16, 1, 0.3, 1),
-              color 0.5s ease,
-              filter 0.8s ease;
-  filter: var(--filter-blue-light);
+              color 0.5s ease;
+}
+
+/* Warm amber blue-light shield overlay without covering modals/focus rings */
+html[data-context="night"]:not([data-high-contrast="true"]) body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background: rgba(180, 95, 10, 0.08);
+  pointer-events: none;
+  z-index: 5;
 }
 
 /* Smooth High-Visibility Focus Ring for Keyboard & Switch Accessibility (WCAG 2.1 AAA) */
@@ -296,8 +302,6 @@ html, body {
 }
 
 .timer-ring-progress {
-  transform: rotate(-90deg);
-  transform-origin: 50% 50%;
   transition: stroke-dashoffset 0.8s cubic-bezier(0.16, 1, 0.3, 1), stroke 0.6s ease;
   filter: drop-shadow(0 0 12px var(--accent-glow));
 }
@@ -335,61 +339,7 @@ html, body {
 }
 
 /* --------------------------------------------------------------------------
-   7. HCI Concept Inspector Drawer (Slide-Over Panel)
-   -------------------------------------------------------------------------- */
-
-.inspector-drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 100%;
-  max-width: 480px;
-  background: rgba(12, 15, 28, 0.94);
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
-  border-left: 1px solid var(--glass-border);
-  box-shadow: -15px 0 50px rgba(0, 0, 0, 0.6);
-  z-index: 60;
-  transform: translateX(105%);
-  transition: transform 0.45s cubic-bezier(0.16, 1, 0.3, 1);
-  display: flex;
-  flex-direction: column;
-}
-
-.inspector-drawer.open {
-  transform: translateX(0%);
-}
-
-.drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.65);
-  backdrop-filter: blur(4px);
-  z-index: 55;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.35s ease;
-}
-
-.drawer-backdrop.active {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/* Telemetry code snippet aesthetic */
-.telemetry-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.8125rem;
-  background: rgba(0, 0, 0, 0.45);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  padding: 0.75rem;
-  color: #38bdf8;
-}
-
-/* --------------------------------------------------------------------------
-   8. Psychological Nudge Modal & Toast Animations
+   7. Psychological Nudge Modal & Toast Animations
    -------------------------------------------------------------------------- */
 
 .nudge-modal-overlay {
@@ -424,19 +374,29 @@ html, body {
   transform: scale(1) translateY(0);
 }
 
-/* Toast Nudge notification */
+/* Toast Nudge notification (positioned above voice badge so they never collide) */
 .toast-container {
   position: fixed;
-  bottom: 1.5rem;
+  bottom: 5.25rem;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 50;
+  z-index: 65;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
   width: 90%;
-  max-width: 440px;
+  max-width: 420px;
   pointer-events: none;
+}
+
+@media (min-width: 640px) {
+  .toast-container {
+    bottom: auto;
+    top: 4.75rem;
+    left: auto;
+    right: 1.5rem;
+    transform: none;
+  }
 }
 
 .toast-item {
@@ -491,10 +451,6 @@ html, body {
    -------------------------------------------------------------------------- */
 
 @media (max-width: 640px) {
-  .inspector-drawer {
-    max-width: 100%;
-  }
-  
   .timer-circle-container svg {
     width: 270px;
     height: 270px;
@@ -592,6 +548,25 @@ html[data-high-contrast="true"] .glass-pill.active {
   background-color: #facc15 !important;
   color: #000000 !important;
   border-color: #facc15 !important;
+}
+
+html[data-high-contrast="true"] input,
+html[data-high-contrast="true"] select,
+html[data-high-contrast="true"] textarea {
+  background-color: #000000 !important;
+  color: #ffffff !important;
+  border: 2px solid #ffffff !important;
+}
+
+html[data-high-contrast="true"] input::placeholder,
+html[data-high-contrast="true"] textarea::placeholder {
+  color: #e2e8f0 !important;
+  opacity: 1 !important;
+}
+
+html[data-high-contrast="true"] .text-slate-400,
+html[data-high-contrast="true"] .text-slate-500 {
+  color: #e2e8f0 !important;
 }
 
 html[data-high-contrast="true"] button:focus-visible,
@@ -692,6 +667,18 @@ html[data-high-contrast="true"] select:focus-visible {
   transform: scale(1);
 }
 
+/* Confirm alertdialog always stacks above other modals (including course-modal) */
+#confirm-modal {
+  z-index: 85;
+}
+
+/* Lock background page scrolling while any modal overlay is open */
+body:has(.app-modal-overlay.open),
+body:has(.nudge-modal-overlay.open),
+body:has(.a11y-modal-overlay.open) {
+  overflow: hidden;
+}
+
 /* Cognitive Fatigue Simplification for Assignment Workspace */
 .fatigue-simplified .assignment-secondary-meta {
   display: none !important;
@@ -700,4 +687,27 @@ html[data-high-contrast="true"] select:focus-visible {
 .fatigue-simplified .assignment-focus-btn {
   padding: 0.65rem 1.15rem !important;
   font-size: 0.875rem !important;
+}
+
+/* Loading Skeleton Shimmer (Mandatory 4th State) */
+.skeleton-card {
+  position: relative;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.skeleton-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.06), transparent);
+  transform: translateX(-100%);
+  animation: skeletonShimmer 1.4s infinite;
+}
+
+@keyframes skeletonShimmer {
+  100% {
+    transform: translateX(100%);
+  }
 }

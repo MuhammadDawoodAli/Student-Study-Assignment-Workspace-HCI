@@ -10,6 +10,24 @@ class AudioEngine {
     this.currentSoundscape = 'rain';
     this.masterVolume = 0.8;
     this.ambientVolume = 0.35;
+    this.stateListeners = [];
+  }
+
+  onStateChange(callback) {
+    if (typeof callback === 'function') {
+      this.stateListeners.push(callback);
+    }
+  }
+
+  emitStateChange() {
+    const snapshot = {
+      isMuted: this.isMuted,
+      isAmbientPlaying: this.isAmbientPlaying,
+      currentSoundscape: this.currentSoundscape
+    };
+    this.stateListeners.forEach(cb => {
+      try { cb(snapshot); } catch (_) {}
+    });
   }
 
   initContext() {
@@ -49,6 +67,7 @@ class AudioEngine {
     if (this.isMuted && this.isAmbientPlaying) {
       this.stopAmbientSound(true);
     }
+    this.emitStateChange();
     return this.isMuted;
   }
 
@@ -213,8 +232,10 @@ class AudioEngine {
         this.startNoiseSoundscape(this.currentSoundscape);
       }
       this.isAmbientPlaying = true;
+      this.emitStateChange();
     } catch (e) {
       this.isAmbientPlaying = false;
+      this.emitStateChange();
     }
   }
 
@@ -351,6 +372,7 @@ class AudioEngine {
     this.ambientExtraNodes = [];
     this.ambientGain = null;
     this.isAmbientPlaying = false;
+    this.emitStateChange();
 
     if (immediate || !this.ctx || !oldGain) {
       try { if (oldNode) { oldNode.stop(); oldNode.disconnect(); } } catch (_) {}
